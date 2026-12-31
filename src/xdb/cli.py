@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import signal
 import sys
 import traceback
+from pathlib import Path
 from xdb.cli_output import (
     _emit_json,
     _emit_text,
@@ -17,7 +19,7 @@ from xdb.cli_output import (
 )
 from xdb.config import set_config_file
 from xdb.cli_parser import build_parser
-from xdb.backend.base import Capability
+from xdb.backend.base import Capability, IlaTriggerConfig, ProbeTrigger
 from xdb.backend.select import select_backend
 from xdb.errors import UnsupportedOperationError, XdbError
 from xdb.hls import (
@@ -42,6 +44,8 @@ from xdb.sim.client import (
     coyote_completed_session,
     coyote_csr_read_session,
     coyote_csr_write_session,
+    coyote_service_csr_read_session,
+    coyote_service_csr_write_session,
     coyote_invoke_session,
     coyote_irq_wait_session,
     coyote_mem_list_session,
@@ -148,19 +152,20 @@ def _resolve_bitstream(cli_value: str | None) -> str:
     return bit
 
 
+def _sha256_file(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _resolve_optional_ltx(cli_value: str | None) -> str | None:
     ltx = cli_value or os.environ.get("FPGA_LTX")
     if not ltx:
         return None
     if not os.path.isfile(ltx):
         raise XdbError(f"ltx not found: {ltx}")
-    return ltx
-
-
-def _resolve_ltx(cli_value: str | None) -> str:
-    ltx = _resolve_optional_ltx(cli_value)
-    if not ltx:
-        raise XdbError("missing ltx: pass --ltx or set FPGA_LTX")
     return ltx
 
 
@@ -174,6 +179,126 @@ def _validate_samples(samples: int) -> int:
     if not _is_power_of_two(samples):
         raise XdbError("--samples must be a power of two (e.g., 128, 256, 512, 1024)")
     return samples
+
+
+def _validate_windows(windows: int) -> int:
+    if windows <= 0:
+        raise XdbError("--windows must be > 0")
+    return windows
+
+
+def _validate_trigger_position(position: int | None, samples: int) -> int | None:
+    if position is not None and not 0 <= position < samples:
+        raise XdbError(f"--trigger-position must be between 0 and {samples - 1}")
+    return position
+
+
+def _parse_trigger_value(value: str) -> str | int:
+    unsigned = value[1:] if value.startswith("-") else value
+    if unsigned == "0" or (unsigned.isdigit() and not unsigned.startswith("0")):
+        return int(value, 10)
+    return value
+
+
+def _load_waveform_manifest(path: str) -> dict[str, object]:
+    try:
+        value = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise XdbError(f"invalid waveform manifest: {path}") from error
+    if not isinstance(value, dict) or value.get("schema") != "xdb.ila-waveform/v1":
+        raise XdbError(f"unsupported waveform manifest: {path}")
+    output = value.get("output")
+    expected_hash = value.get("output_sha256")
+    if not isinstance(output, str) or not isinstance(expected_hash, str):
+        raise XdbError(f"waveform manifest lacks output identity: {path}")
+    if not os.path.isfile(output) or _sha256_file(output) != expected_hash:
+        raise XdbError(f"waveform output is missing or modified: {output}")
+    return value
+
+
+def _compare_waveform_manifests(baseline: str, new: str) -> dict[str, object]:
+    old = _load_waveform_manifest(baseline)
+    current = _load_waveform_manifest(new)
+    keys = ("export_format", "selection")
+    metadata_changes = {
+        key: {"baseline": old.get(key), "new": current.get(key)}
+        for key in keys
+        if old.get(key) != current.get(key)
+    }
+    return {
+        "baseline": baseline,
+        "new": new,
+        "identical_waveform": old["output_sha256"] == current["output_sha256"],
+        "metadata_changes": metadata_changes,
+    }
+
+
+def _resolve_tsm(path: str | None) -> str | None:
+    if path is None:
+        return None
+    if not os.path.isfile(path):
+        raise XdbError(f"trigger state-machine file not found: {path}")
+    return path
+
+
+def _parse_vio_values(values: list[str]) -> dict[str, int]:
+    parsed: dict[str, int] = {}
+    for item in values:
+        if "=" not in item:
+            raise XdbError(f"invalid VIO assignment {item!r}: expected PROBE=VALUE")
+        probe, raw_value = item.split("=", 1)
+        if not probe or probe in parsed:
+            raise XdbError(f"invalid or duplicate VIO probe assignment: {probe!r}")
+        try:
+            parsed[probe] = int(raw_value, 0)
+        except ValueError as error:
+            raise XdbError(f"invalid integer VIO value for {probe}: {raw_value}") from error
+    return parsed
+
+
+def _resolve_probe_triggers(value: object) -> list[ProbeTrigger]:
+    if value is None:
+        return []
+    if isinstance(value, list) and all(isinstance(item, dict) for item in value):
+        result: list[ProbeTrigger] = []
+        for item in value:
+            assert isinstance(item, dict)
+            try:
+                operator = str(item["operator"])
+                if operator not in {"==", "!=", ">", "<", ">=", "<=", "||"}:
+                    raise XdbError(f"unsupported trigger operator {operator}")
+                result.append(
+                    {
+                        "probe": str(item["probe"]),
+                        "operator": operator,
+                        "value": item["value"],
+                    }
+                )
+            except KeyError as error:
+                raise XdbError("profile trigger requires probe, operator, and value") from error
+        return result
+    if isinstance(value, list) and all(isinstance(item, list) for item in value):
+        return _parse_probe_triggers(value)
+    raise XdbError("trigger comparisons must be a list")
+
+
+def _parse_probe_triggers(values: list[list[str]]) -> list[ProbeTrigger]:
+    operators = {"==", "!=", ">", "<", ">=", "<=", "||"}
+    triggers: list[ProbeTrigger] = []
+    for probe, operator, value in values:
+        if operator not in operators:
+            raise XdbError(
+                f"unsupported trigger operator {operator}: expected one of "
+                + ", ".join(sorted(operators))
+            )
+        triggers.append(
+            {
+                "probe": probe,
+                "operator": operator,
+                "value": _parse_trigger_value(value),
+            }
+        )
+    return triggers
 
 
 def _unsupported_operation_message(
@@ -1020,6 +1145,22 @@ def main() -> None:  # pyright: ignore[reportGeneralTypeIssues]
                         _parse_int(args.value, what="CSR value"),
                     )
                 )
+            elif args.sim_cmd == "service-csr" and args.sim_service_csr_cmd == "read":
+                _print(
+                    coyote_service_csr_read_session(
+                        args.session,
+                        _parse_int(args.addr, what="resident-service CSR address"),
+                        timeout_seconds=_validate_positive_timeout_seconds(args.timeout),
+                    )
+                )
+            elif args.sim_cmd == "service-csr" and args.sim_service_csr_cmd == "write":
+                _print(
+                    coyote_service_csr_write_session(
+                        args.session,
+                        _parse_int(args.addr, what="resident-service CSR address"),
+                        _parse_int(args.value, what="resident-service CSR value"),
+                    )
+                )
             elif args.sim_cmd == "mem" and args.sim_mem_cmd == "map":
                 _print(
                     coyote_mem_map_session(
@@ -1150,8 +1291,83 @@ def main() -> None:  # pyright: ignore[reportGeneralTypeIssues]
             _run_vivado(args)
             return
 
+        if args.cmd == "hw-bundle":
+            from xdb.hardware_bundle import create_hardware_bundle
+            from xdb.hw_session import hardware_session_status
+
+            if args.hw_bundle_cmd == "create":
+                session_context = (
+                    hardware_session_status(args.session) if args.session is not None else None
+                )
+                _print(
+                    create_hardware_bundle(
+                        args.out,
+                        args.manifest,
+                        max_bytes=args.max_bytes,
+                        session_context=session_context,
+                    )
+                )
+            else:
+                p.error(f"unknown hw-bundle command: {args.hw_bundle_cmd}")
+            return
+
+        if args.cmd == "waveform":
+            if args.waveform_cmd == "compare":
+                _print(_compare_waveform_manifests(args.baseline, args.new))
+            else:
+                p.error(f"unknown waveform command: {args.waveform_cmd}")
+            return
+
+        if args.cmd == "hw-session":
+            from xdb.hw_session import (
+                close_hardware_session,
+                hardware_session_status,
+                launch_hardware_session,
+            )
+
+            if args.hw_session_cmd == "launch":
+                _print(launch_hardware_session(args.name))
+            elif args.hw_session_cmd == "status":
+                _print(hardware_session_status(args.name))
+            elif args.hw_session_cmd == "close":
+                _print(close_hardware_session(args.name, force=args.force))
+            else:
+                p.error(f"unknown hw-session command: {args.hw_session_cmd}")
+            return
+
         backend = select_backend()
-        if args.cmd == "targets":
+        if args.cmd == "vio":
+            part_hint = _require_part_hint(args.part_hint)
+            ltx = _resolve_optional_ltx(args.ltx)
+            if args.vio_cmd == "list":
+                _require_capability(
+                    backend, Capability.VIO_LIST, operation="vio list", target_hint=part_hint
+                )
+                result = backend.list_vios(part_hint, timeout=args.timeout, ltx=ltx)
+            elif args.vio_cmd == "read":
+                _require_capability(
+                    backend, Capability.VIO_READ, operation="vio read", target_hint=part_hint
+                )
+                result = backend.read_vio(
+                    part_hint, args.vio, args.probe, timeout=args.timeout, ltx=ltx
+                )
+            elif args.vio_cmd == "write":
+                _require_capability(
+                    backend, Capability.VIO_WRITE, operation="vio write", target_hint=part_hint
+                )
+                if not args.yes:
+                    raise XdbError("vio write requires --yes confirmation")
+                result = backend.write_vio(
+                    part_hint,
+                    args.vio,
+                    _parse_vio_values(args.set),
+                    timeout=args.timeout,
+                    ltx=ltx,
+                )
+            else:
+                p.error(f"unknown vio command: {args.vio_cmd}")
+            _print(result)
+        elif args.cmd == "targets":
             _require_capability(
                 backend,
                 Capability.TARGETS,
@@ -1168,14 +1384,17 @@ def main() -> None:  # pyright: ignore[reportGeneralTypeIssues]
                 target_hint=part_hint,
             )
             bit = _resolve_bitstream(args.bit)
-            ltx = _resolve_ltx(args.ltx)
-            result = backend.program(
+            ltx = _resolve_optional_ltx(args.ltx)
+            backend_result = backend.program(
                 bit,
                 ltx,
                 part_hint,
                 timeout=args.timeout,
             )
+            result = dict(backend_result)
+            result["backend"] = backend.name
             result["bitstream"] = bit
+            result["bitstream_sha256"] = _sha256_file(bit)
             result["ltx"] = ltx
             _print(result)
         elif args.cmd == "ilas":
@@ -1193,6 +1412,254 @@ def main() -> None:  # pyright: ignore[reportGeneralTypeIssues]
                     ltx=_resolve_optional_ltx(args.ltx),
                 )
             )
+        elif args.cmd == "ila":
+            part_hint = _require_part_hint(args.part_hint)
+            _require_capability(
+                backend,
+                Capability.ILA_CONTROL,
+                operation=f"ila {args.ila_cmd}",
+                target_hint=part_hint,
+            )
+            ltx = _resolve_optional_ltx(args.ltx)
+            profile: dict[str, object] = {}
+            if getattr(args, "profile", None) is not None:
+                from xdb.capture_profiles import load_capture_profile
+
+                if getattr(args, "profile_name", None) is None:
+                    raise XdbError("--profile requires --profile-name")
+                profile = load_capture_profile(args.profile, args.profile_name)
+            elif getattr(args, "profile_name", None) is not None:
+                raise XdbError("--profile-name requires --profile")
+            if args.ila_cmd == "with-capture":
+                from xdb.capture_profiles import profile_value
+                from xdb.hardware_workflow import capture_around_command
+
+                samples = _validate_samples(int(profile_value(args, profile, "samples", 2048)))
+                windows = _validate_windows(int(profile_value(args, profile, "windows", 1)))
+                trigger_position = _validate_trigger_position(
+                    profile_value(args, profile, "trigger_position"), samples
+                )
+                triggers = _resolve_probe_triggers(profile_value(args, profile, "triggers", []))
+                if windows != 1:
+                    _require_capability(
+                        backend,
+                        Capability.ILA_MULTI_WINDOW_CAPTURE,
+                        operation="ila with-capture --windows",
+                        target_hint=part_hint,
+                    )
+                if triggers:
+                    _require_capability(
+                        backend,
+                        Capability.ILA_BASIC_TRIGGER,
+                        operation="ila with-capture --trigger",
+                        target_hint=part_hint,
+                    )
+                result = capture_around_command(
+                    backend,
+                    part_hint=part_hint,
+                    ila_name=args.ila,
+                    output_path=args.out,
+                    command=args.exec_command,
+                    samples=samples,
+                    windows=windows,
+                    trigger_position=trigger_position,
+                    triggers=triggers,
+                    ltx=ltx,
+                    capture_timeout=args.timeout,
+                    export_format=str(
+                        args.format
+                        if args.format is not None
+                        else profile.get("export_format", "csv")
+                    ).upper(),
+                    host_timeout=args.host_timeout,
+                    host_cwd=args.cwd,
+                    host_env=args.env,
+                )
+                if result["host"]["exit_code"] != args.expect_exit_code:
+                    _print(result)
+                    raise XdbError(
+                        f"host command exited with {result['host']['exit_code']}; "
+                        f"expected {args.expect_exit_code}"
+                    )
+            elif args.ila_cmd == "group-arm":
+                _require_capability(
+                    backend,
+                    Capability.ILA_MULTI_CORE,
+                    operation="ila group-arm",
+                    target_hint=part_hint,
+                )
+                from xdb.capture_profiles import profile_value
+
+                samples = _validate_samples(int(profile_value(args, profile, "samples", 2048)))
+                windows = _validate_windows(int(profile_value(args, profile, "windows", 1)))
+                trigger_position = _validate_trigger_position(
+                    profile_value(args, profile, "trigger_position"), samples
+                )
+                triggers = _resolve_probe_triggers(profile_value(args, profile, "triggers", []))
+                source_ila = profile_value(args, profile, "source_ila", None)
+                if source_ila is not None and not triggers:
+                    raise XdbError("--source-ila requires at least one --trigger")
+                result = backend.arm_ila_group(
+                    part_hint,
+                    args.ila,
+                    samples,
+                    timeout=args.timeout,
+                    ltx=ltx,
+                    windows=windows,
+                    trigger_position=trigger_position,
+                    triggers=triggers,
+                    source_ila=source_ila,
+                )
+            elif args.ila_cmd == "group-status":
+                _require_capability(
+                    backend,
+                    Capability.ILA_MULTI_CORE,
+                    operation="ila group-status",
+                    target_hint=part_hint,
+                )
+                result = backend.ila_group_status(
+                    part_hint, args.ila, timeout=args.timeout, ltx=ltx
+                )
+            elif args.ila_cmd == "group-wait":
+                _require_capability(
+                    backend,
+                    Capability.ILA_MULTI_CORE,
+                    operation="ila group-wait",
+                    target_hint=part_hint,
+                )
+                result = backend.wait_ila_group(part_hint, args.ila, timeout=args.timeout, ltx=ltx)
+            elif args.ila_cmd == "group-upload":
+                _require_capability(
+                    backend,
+                    Capability.ILA_MULTI_CORE,
+                    operation="ila group-upload",
+                    target_hint=part_hint,
+                )
+                result = backend.upload_ila_group(
+                    part_hint,
+                    args.ila,
+                    args.out_dir,
+                    timeout=args.timeout,
+                    ltx=ltx,
+                    export_format=args.format.upper(),
+                )
+            elif args.ila_cmd == "arm":
+                from xdb.capture_profiles import profile_value
+
+                samples = _validate_samples(int(profile_value(args, profile, "samples", 2048)))
+                windows = _validate_windows(int(profile_value(args, profile, "windows", 1)))
+                trigger_position = _validate_trigger_position(
+                    profile_value(args, profile, "trigger_position"), samples
+                )
+                triggers = _resolve_probe_triggers(profile_value(args, profile, "triggers", []))
+                capture_values = _resolve_probe_triggers(
+                    profile_value(args, profile, "capture_values", [])
+                )
+                tsm_path = _resolve_tsm(profile_value(args, profile, "tsm_path", None))
+                trigger_condition = str(profile_value(args, profile, "trigger_condition", "and"))
+                capture_condition = str(profile_value(args, profile, "capture_condition", "and"))
+                trig_in = str(profile_value(args, profile, "trig_in", "disabled"))
+                trig_out = str(profile_value(args, profile, "trig_out", "disabled"))
+                if tsm_path and triggers:
+                    raise XdbError("--tsm and --trigger are mutually exclusive")
+                advanced_requested = bool(
+                    tsm_path
+                    or capture_values
+                    or trigger_condition != "and"
+                    or capture_condition != "and"
+                    or trig_in != "disabled"
+                    or trig_out != "disabled"
+                )
+                advanced_trigger: IlaTriggerConfig | None = None
+                if advanced_requested:
+                    _require_capability(
+                        backend,
+                        Capability.ILA_ADVANCED_TRIGGER,
+                        operation="ila arm advanced trigger",
+                        target_hint=part_hint,
+                    )
+                    advanced_trigger = {
+                        "trigger_condition": trigger_condition,
+                        "capture_condition": capture_condition,
+                        "capture_values": capture_values,
+                        "trig_in": trig_in,
+                        "trig_out": trig_out,
+                    }
+                    if tsm_path is not None:
+                        advanced_trigger["tsm_path"] = tsm_path
+                if windows != 1:
+                    _require_capability(
+                        backend,
+                        Capability.ILA_MULTI_WINDOW_CAPTURE,
+                        operation="ila arm --windows",
+                        target_hint=part_hint,
+                    )
+                if trigger_position is not None:
+                    _require_capability(
+                        backend,
+                        Capability.ILA_CAPTURE_POSITION,
+                        operation="ila arm --trigger-position",
+                        target_hint=part_hint,
+                    )
+                if triggers:
+                    _require_capability(
+                        backend,
+                        Capability.ILA_BASIC_TRIGGER,
+                        operation="ila arm --trigger",
+                        target_hint=part_hint,
+                    )
+                result = backend.arm_ila(
+                    part_hint,
+                    args.ila,
+                    samples,
+                    timeout=args.timeout,
+                    ltx=ltx,
+                    windows=windows,
+                    trigger_position=trigger_position,
+                    triggers=triggers,
+                    advanced_trigger=advanced_trigger,
+                )
+            elif args.ila_cmd == "compile-trigger":
+                _require_capability(
+                    backend,
+                    Capability.ILA_ADVANCED_TRIGGER,
+                    operation="ila compile-trigger",
+                    target_hint=part_hint,
+                )
+                result = backend.compile_ila_trigger(
+                    part_hint,
+                    args.ila,
+                    _resolve_tsm(args.tsm) or "",
+                    timeout=args.timeout,
+                    ltx=ltx,
+                )
+                if result["error_count"] != 0:
+                    _print(result)
+                    raise XdbError(
+                        f"trigger state-machine compilation failed with {result['error_count']} errors"
+                    )
+            elif args.ila_cmd == "status":
+                result = backend.ila_status(part_hint, args.ila, timeout=args.timeout, ltx=ltx)
+            elif args.ila_cmd == "wait":
+                result = backend.wait_ila(part_hint, args.ila, timeout=args.timeout, ltx=ltx)
+            elif args.ila_cmd == "upload":
+                result = backend.upload_ila(
+                    part_hint,
+                    args.ila,
+                    args.output,
+                    timeout=args.timeout,
+                    ltx=ltx,
+                    export_format=args.format.upper(),
+                    probe_names=args.probe,
+                    start_window=args.start_window,
+                    window_count=args.window_count,
+                    start_sample=args.start_sample,
+                    sample_count=args.sample_count,
+                    include_gap=args.include_gap,
+                )
+            else:
+                p.error(f"unknown ila command: {args.ila_cmd}")
+            _print(result)
         elif args.cmd == "capture":
             part_hint = _require_part_hint(args.part_hint)
             _require_capability(
@@ -1201,25 +1668,69 @@ def main() -> None:  # pyright: ignore[reportGeneralTypeIssues]
                 operation="capture",
                 target_hint=part_hint,
             )
+            samples = _validate_samples(args.samples)
+            windows = _validate_windows(args.windows)
+            trigger_position = _validate_trigger_position(args.trigger_position, samples)
+            triggers = _parse_probe_triggers(args.trigger)
+            if windows != 1:
+                _require_capability(
+                    backend,
+                    Capability.ILA_MULTI_WINDOW_CAPTURE,
+                    operation="capture --windows",
+                    target_hint=part_hint,
+                )
+            if trigger_position is not None:
+                _require_capability(
+                    backend,
+                    Capability.ILA_CAPTURE_POSITION,
+                    operation="capture --trigger-position",
+                    target_hint=part_hint,
+                )
+            if triggers:
+                _require_capability(
+                    backend,
+                    Capability.ILA_BASIC_TRIGGER,
+                    operation="capture --trigger",
+                    target_hint=part_hint,
+                )
             _print(
                 backend.capture(
                     part_hint,
                     args.ila,
                     args.csv,
-                    _validate_samples(args.samples),
+                    samples,
+                    timeout=args.timeout,
+                    ltx=_resolve_optional_ltx(args.ltx),
+                    windows=windows,
+                    trigger_position=trigger_position,
+                    triggers=triggers,
+                )
+            )
+        elif args.cmd == "instruments":
+            part_hint = _require_part_hint(args.part_hint)
+            if args.instruments_cmd == "list":
+                _require_capability(
+                    backend,
+                    Capability.INSTRUMENTS_LIST,
+                    operation="instruments list",
+                    target_hint=part_hint,
+                )
+                result = backend.list_instruments(part_hint, timeout=args.timeout)
+            elif args.instruments_cmd == "inventory":
+                _require_capability(
+                    backend,
+                    Capability.CORE_INVENTORY,
+                    operation="instruments inventory",
+                    target_hint=part_hint,
+                )
+                result = backend.core_inventory(
+                    part_hint,
                     timeout=args.timeout,
                     ltx=_resolve_optional_ltx(args.ltx),
                 )
-            )
-        elif args.cmd == "instruments" and args.instruments_cmd == "list":
-            part_hint = _require_part_hint(args.part_hint)
-            _require_capability(
-                backend,
-                Capability.INSTRUMENTS_LIST,
-                operation="instruments list",
-                target_hint=part_hint,
-            )
-            _print(backend.list_instruments(part_hint, timeout=args.timeout))
+            else:
+                p.error(f"unknown instruments command: {args.instruments_cmd}")
+            _print(result)
         else:
             p.error(f"unknown command: {args.cmd}")
     except XdbError as e:

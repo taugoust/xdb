@@ -15,8 +15,13 @@ from xdb.errors import XdbError
 from xdb.backend.base import (
     Capability,
     CaptureResult,
+    IlaArmResult,
+    IlaStatusResult,
+    IlaTriggerCompileResult,
+    IlaTriggerConfig,
     InstrumentsResult,
     ListIlasResult,
+    ProbeTrigger,
     ProgramResult,
     TargetsResult,
 )
@@ -52,6 +57,129 @@ class VivadoBackend:
     ) -> ListIlasResult:
         return list_ilas(part_hint, timeout=timeout, ltx=ltx)
 
+    def arm_ila(
+        self,
+        part_hint: str,
+        ila_name: str,
+        samples: int,
+        timeout: int = 120,
+        *,
+        ltx: str | None = None,
+        windows: int = 1,
+        trigger_position: int | None = None,
+        triggers: list[ProbeTrigger] | None = None,
+        advanced_trigger: IlaTriggerConfig | None = None,
+    ) -> IlaArmResult:
+        del part_hint, ila_name, samples, timeout, ltx, windows, trigger_position, triggers
+        del advanced_trigger
+        raise XdbError("decoupled ILA lifecycle is not supported by the Vivado backend")
+
+    def compile_ila_trigger(
+        self,
+        part_hint: str,
+        ila_name: str,
+        tsm_path: str,
+        timeout: int = 120,
+        *,
+        ltx: str | None = None,
+    ) -> IlaTriggerCompileResult:
+        del part_hint, ila_name, tsm_path, timeout, ltx
+        raise XdbError("advanced ILA triggers are not supported by the Vivado backend")
+
+    def ila_status(
+        self,
+        part_hint: str,
+        ila_name: str,
+        timeout: int = 120,
+        *,
+        ltx: str | None = None,
+    ) -> IlaStatusResult:
+        del part_hint, ila_name, timeout, ltx
+        raise XdbError("decoupled ILA lifecycle is not supported by the Vivado backend")
+
+    def wait_ila(
+        self,
+        part_hint: str,
+        ila_name: str,
+        timeout: int = 120,
+        *,
+        ltx: str | None = None,
+    ) -> IlaStatusResult:
+        del part_hint, ila_name, timeout, ltx
+        raise XdbError("decoupled ILA lifecycle is not supported by the Vivado backend")
+
+    def upload_ila(
+        self,
+        part_hint: str,
+        ila_name: str,
+        output_path: str,
+        timeout: int = 120,
+        *,
+        ltx: str | None = None,
+        export_format: str = "CSV",
+        probe_names: list[str] | None = None,
+        start_window: int = 0,
+        window_count: int | None = None,
+        start_sample: int = 0,
+        sample_count: int | None = None,
+        include_gap: bool = False,
+    ) -> CaptureResult:
+        del part_hint, ila_name, output_path, timeout, ltx, export_format, probe_names
+        del start_window, window_count, start_sample, sample_count, include_gap
+        raise XdbError("decoupled ILA lifecycle is not supported by the Vivado backend")
+
+    def arm_ila_group(
+        self,
+        part_hint: str,
+        ila_names: list[str],
+        samples: int,
+        timeout: int = 120,
+        *,
+        ltx: str | None = None,
+        windows: int = 1,
+        trigger_position: int | None = None,
+        triggers: list[ProbeTrigger] | None = None,
+        source_ila: str | None = None,
+    ) -> dict[str, object]:
+        del part_hint, ila_names, samples, timeout, ltx, windows, trigger_position, triggers
+        del source_ila
+        raise XdbError("multi-ILA coordination is not supported by the Vivado backend")
+
+    def ila_group_status(
+        self,
+        part_hint: str,
+        ila_names: list[str],
+        timeout: int = 120,
+        *,
+        ltx: str | None = None,
+    ) -> dict[str, object]:
+        del part_hint, ila_names, timeout, ltx
+        raise XdbError("multi-ILA coordination is not supported by the Vivado backend")
+
+    def wait_ila_group(
+        self,
+        part_hint: str,
+        ila_names: list[str],
+        timeout: int = 120,
+        *,
+        ltx: str | None = None,
+    ) -> dict[str, object]:
+        del part_hint, ila_names, timeout, ltx
+        raise XdbError("multi-ILA coordination is not supported by the Vivado backend")
+
+    def upload_ila_group(
+        self,
+        part_hint: str,
+        ila_names: list[str],
+        output_dir: str,
+        timeout: int = 120,
+        *,
+        ltx: str | None = None,
+        export_format: str = "CSV",
+    ) -> dict[str, object]:
+        del part_hint, ila_names, output_dir, timeout, ltx, export_format
+        raise XdbError("multi-ILA coordination is not supported by the Vivado backend")
+
     def capture(
         self,
         part_hint: str,
@@ -61,8 +189,60 @@ class VivadoBackend:
         timeout: int = 120,
         *,
         ltx: str | None = None,
+        windows: int = 1,
+        trigger_position: int | None = None,
+        triggers: list[ProbeTrigger] | None = None,
     ) -> CaptureResult:
-        return capture(part_hint, ila_name, csv_path, samples, timeout=timeout, ltx=ltx)
+        if windows != 1 or trigger_position is not None or triggers:
+            raise XdbError(
+                "Vivado backend does not support multi-window, explicit-position, or probe-trigger capture"
+            )
+        result = dict(capture(part_hint, ila_name, csv_path, samples, timeout=timeout, ltx=ltx))
+        result.update(
+            {
+                "windows": 1,
+                "total_samples": samples,
+                "trigger_position": samples // 2 if trigger_position is None else trigger_position,
+                "triggers": [],
+            }
+        )
+        return cast(CaptureResult, result)
+
+    def core_inventory(
+        self, part_hint: str, timeout: int = 180, *, ltx: str | None = None
+    ) -> dict[str, object]:
+        del part_hint, timeout, ltx
+        raise XdbError("detailed core inventory is not supported by the Vivado backend")
+
+    def list_vios(
+        self, part_hint: str, timeout: int = 180, *, ltx: str | None = None
+    ) -> dict[str, object]:
+        del part_hint, timeout, ltx
+        raise XdbError("VIO is not supported by the Vivado backend")
+
+    def read_vio(
+        self,
+        part_hint: str,
+        vio_name: str,
+        probes: list[str] | None = None,
+        timeout: int = 120,
+        *,
+        ltx: str | None = None,
+    ) -> dict[str, object]:
+        del part_hint, vio_name, probes, timeout, ltx
+        raise XdbError("VIO is not supported by the Vivado backend")
+
+    def write_vio(
+        self,
+        part_hint: str,
+        vio_name: str,
+        values: dict[str, int],
+        timeout: int = 120,
+        *,
+        ltx: str | None = None,
+    ) -> dict[str, object]:
+        del part_hint, vio_name, values, timeout, ltx
+        raise XdbError("VIO is not supported by the Vivado backend")
 
     def list_instruments(self, part_hint: str, timeout: int = 180) -> InstrumentsResult:
         ilas = self.list_ilas(part_hint, timeout=timeout)

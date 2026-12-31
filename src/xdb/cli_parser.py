@@ -28,12 +28,17 @@ def build_parser() -> argparse.ArgumentParser:
         "targets",
         "program",
         "ilas",
+        "ila",
         "capture",
         "reports",
         "util",
         "timing",
         "vivado",
         "instruments",
+        "hw-session",
+        "hw-bundle",
+        "waveform",
+        "vio",
         "hls",
         "docs",
         "sim",
@@ -78,8 +83,202 @@ def build_parser() -> argparse.ArgumentParser:
     s_capture.add_argument("--fpga-bdf", default=os.environ.get("FPGA_BDF"))
     s_capture.add_argument("--ila", required=True)
     s_capture.add_argument("--csv", required=True)
-    s_capture.add_argument("--samples", type=int, default=2048)
+    s_capture.add_argument("--samples", type=int, default=2048, help="samples per capture window")
+    s_capture.add_argument("--windows", type=int, default=1, help="number of capture windows")
+    s_capture.add_argument(
+        "--trigger-position",
+        type=int,
+        default=None,
+        help="trigger sample index in each window (default: middle)",
+    )
+    s_capture.add_argument(
+        "--trigger",
+        action="append",
+        nargs=3,
+        default=[],
+        metavar=("PROBE", "OPERATOR", "VALUE"),
+        help="basic probe comparison; repeat to combine comparisons with AND",
+    )
     s_capture.add_argument("--timeout", type=int, default=120)
+
+    s_ila = sub.add_parser("ila", help="control a ChipScoPy ILA capture lifecycle")
+    _add_debug_flag(s_ila)
+    ila_sub = s_ila.add_subparsers(dest="ila_cmd", required=True)
+
+    def add_ila_target_args(sp: argparse.ArgumentParser) -> None:
+        _add_debug_flag(sp)
+        sp.add_argument("--part-hint", "--fpga-part-hint", dest="part_hint", default=None)
+        sp.add_argument("--ltx", default=None)
+        sp.add_argument("--fdev-name", default=os.environ.get("FDEV_NAME"))
+        sp.add_argument("--fpga-bdf", default=os.environ.get("FPGA_BDF"))
+        sp.add_argument("--ila", required=True)
+        sp.add_argument("--timeout", type=int, default=120)
+
+    def add_capture_profile_args(sp: argparse.ArgumentParser) -> None:
+        sp.add_argument("--profile", default=None, help="JSON/TOML capture profile document")
+        sp.add_argument("--profile-name", default=None, help="named profile within the document")
+
+    s_ila_arm = ila_sub.add_parser("arm", help="arm an ILA without waiting")
+    add_ila_target_args(s_ila_arm)
+    add_capture_profile_args(s_ila_arm)
+    s_ila_arm.add_argument("--samples", type=int, default=None, help="samples per window")
+    s_ila_arm.add_argument("--windows", type=int, default=None)
+    s_ila_arm.add_argument("--trigger-position", type=int, default=None)
+    s_ila_arm.add_argument(
+        "--trigger",
+        action="append",
+        nargs=3,
+        default=None,
+        metavar=("PROBE", "OPERATOR", "VALUE"),
+    )
+    s_ila_arm.add_argument(
+        "--trigger-condition", choices=["and", "or", "nand", "nor"], default=None
+    )
+    s_ila_arm.add_argument(
+        "--capture-value",
+        action="append",
+        nargs=3,
+        default=None,
+        metavar=("PROBE", "OPERATOR", "VALUE"),
+        help="capture qualifier comparison",
+    )
+    s_ila_arm.add_argument(
+        "--capture-condition", choices=["and", "or", "nand", "nor"], default=None
+    )
+    s_ila_arm.add_argument("--tsm", default=None, help="ChipScoPy trigger state-machine file")
+    s_ila_arm.add_argument(
+        "--trig-in",
+        choices=["disabled", "trig_in_only", "trigger_or_trig_in"],
+        default=None,
+    )
+    s_ila_arm.add_argument(
+        "--trig-out",
+        choices=["disabled", "trigger_only", "trig_in_only", "trigger_or_trig_in"],
+        default=None,
+    )
+
+    s_ila_with_capture = ila_sub.add_parser(
+        "with-capture", help="capture an ILA around a bounded host command"
+    )
+    add_ila_target_args(s_ila_with_capture)
+    add_capture_profile_args(s_ila_with_capture)
+    s_ila_with_capture.add_argument("--samples", type=int, default=None)
+    s_ila_with_capture.add_argument("--windows", type=int, default=None)
+    s_ila_with_capture.add_argument("--trigger-position", type=int, default=None)
+    s_ila_with_capture.add_argument(
+        "--trigger", action="append", nargs=3, default=None, metavar=("PROBE", "OPERATOR", "VALUE")
+    )
+    s_ila_with_capture.add_argument("--out", required=True)
+    s_ila_with_capture.add_argument("--format", choices=["csv", "vcd", "citf"], default=None)
+    s_ila_with_capture.add_argument("--host-timeout", type=float, default=60.0)
+    s_ila_with_capture.add_argument("--cwd", default=None)
+    s_ila_with_capture.add_argument("--env", action="append", default=[])
+    s_ila_with_capture.add_argument(
+        "--expect-exit-code", type=int, default=0, help="expected host command exit code"
+    )
+    s_ila_with_capture.add_argument("--exec", action="store_true", required=True)
+    s_ila_with_capture.add_argument("exec_command", nargs=argparse.REMAINDER)
+
+    s_ila_compile = ila_sub.add_parser(
+        "compile-trigger", help="compile a ChipScoPy trigger state machine without arming"
+    )
+    add_ila_target_args(s_ila_compile)
+    s_ila_compile.add_argument("--tsm", required=True)
+
+    def add_ila_group_target_args(sp: argparse.ArgumentParser) -> None:
+        _add_debug_flag(sp)
+        sp.add_argument("--part-hint", "--fpga-part-hint", dest="part_hint", default=None)
+        sp.add_argument("--ltx", default=None)
+        sp.add_argument("--ila", action="append", required=True)
+        sp.add_argument("--timeout", type=int, default=120)
+
+    s_group_arm = ila_sub.add_parser("group-arm", help="arm multiple ILAs")
+    add_ila_group_target_args(s_group_arm)
+    add_capture_profile_args(s_group_arm)
+    s_group_arm.add_argument("--samples", type=int, default=None)
+    s_group_arm.add_argument("--windows", type=int, default=None)
+    s_group_arm.add_argument("--trigger-position", type=int, default=None)
+    s_group_arm.add_argument(
+        "--trigger", action="append", nargs=3, default=None, metavar=("PROBE", "OPERATOR", "VALUE")
+    )
+    s_group_arm.add_argument(
+        "--source-ila", default=None, help="ILA that drives TRIG-OUT; other members use TRIG-IN"
+    )
+    s_group_status = ila_sub.add_parser("group-status", help="read multiple ILA statuses")
+    add_ila_group_target_args(s_group_status)
+    s_group_wait = ila_sub.add_parser("group-wait", help="wait for multiple ILAs")
+    add_ila_group_target_args(s_group_wait)
+    s_group_upload = ila_sub.add_parser("group-upload", help="upload correlated ILA waveforms")
+    add_ila_group_target_args(s_group_upload)
+    s_group_upload.add_argument("--out-dir", required=True)
+    s_group_upload.add_argument("--format", choices=["csv", "vcd", "citf"], default="csv")
+
+    s_ila_status = ila_sub.add_parser("status", help="read capture status")
+    add_ila_target_args(s_ila_status)
+    s_ila_wait = ila_sub.add_parser("wait", help="wait for capture completion")
+    add_ila_target_args(s_ila_wait)
+    s_ila_upload = ila_sub.add_parser("upload", help="upload a completed waveform")
+    add_ila_target_args(s_ila_upload)
+    s_ila_upload.add_argument("--out", "--csv", dest="output", required=True)
+    s_ila_upload.add_argument("--format", choices=["csv", "vcd", "citf"], default="csv")
+    s_ila_upload.add_argument("--probe", action="append", default=None)
+    s_ila_upload.add_argument("--start-window", type=int, default=0)
+    s_ila_upload.add_argument("--window-count", type=int, default=None)
+    s_ila_upload.add_argument("--start-sample", type=int, default=0)
+    s_ila_upload.add_argument("--sample-count", type=int, default=None)
+    s_ila_upload.add_argument("--include-gap", action="store_true")
+
+    s_hw_bundle = sub.add_parser("hw-bundle", help="export portable hardware-debug evidence")
+    _add_debug_flag(s_hw_bundle)
+    hw_bundle_sub = s_hw_bundle.add_subparsers(dest="hw_bundle_cmd", required=True)
+    s_hw_bundle_create = hw_bundle_sub.add_parser("create")
+    _add_debug_flag(s_hw_bundle_create)
+    s_hw_bundle_create.add_argument("--out", required=True)
+    s_hw_bundle_create.add_argument("--manifest", action="append", required=True)
+    s_hw_bundle_create.add_argument("--session", default=None)
+    s_hw_bundle_create.add_argument("--max-bytes", type=int, default=64 * 1024 * 1024)
+
+    s_hw_session = sub.add_parser("hw-session", help="manage a persistent hardware session")
+    _add_debug_flag(s_hw_session)
+    hw_session_sub = s_hw_session.add_subparsers(dest="hw_session_cmd", required=True)
+    for command in ("launch", "status", "close"):
+        command_parser = hw_session_sub.add_parser(command)
+        _add_debug_flag(command_parser)
+        command_parser.add_argument("--name", default="default")
+        if command == "close":
+            command_parser.add_argument("--force", action="store_true")
+
+    s_vio = sub.add_parser("vio", help="inspect or drive ChipScoPy VIO cores")
+    _add_debug_flag(s_vio)
+    vio_sub = s_vio.add_subparsers(dest="vio_cmd", required=True)
+
+    def add_vio_target_args(sp: argparse.ArgumentParser, *, require_vio: bool) -> None:
+        _add_debug_flag(sp)
+        sp.add_argument("--part-hint", "--fpga-part-hint", dest="part_hint", default=None)
+        sp.add_argument("--ltx", default=None)
+        sp.add_argument("--timeout", type=int, default=120)
+        if require_vio:
+            sp.add_argument("--vio", required=True)
+
+    s_vio_list = vio_sub.add_parser("list")
+    add_vio_target_args(s_vio_list, require_vio=False)
+    s_vio_read = vio_sub.add_parser("read")
+    add_vio_target_args(s_vio_read, require_vio=True)
+    s_vio_read.add_argument("--probe", action="append", default=None)
+    s_vio_write = vio_sub.add_parser("write")
+    add_vio_target_args(s_vio_write, require_vio=True)
+    s_vio_write.add_argument("--set", action="append", required=True, metavar="PROBE=VALUE")
+    s_vio_write.add_argument(
+        "--yes", action="store_true", help="confirm that VIO outputs may change hardware state"
+    )
+
+    s_waveform = sub.add_parser("waveform", help="inspect exported ILA waveform manifests")
+    _add_debug_flag(s_waveform)
+    waveform_sub = s_waveform.add_subparsers(dest="waveform_cmd", required=True)
+    s_waveform_compare = waveform_sub.add_parser("compare")
+    _add_debug_flag(s_waveform_compare)
+    s_waveform_compare.add_argument("baseline")
+    s_waveform_compare.add_argument("new")
 
     def add_reports_utilization_args(sp: argparse.ArgumentParser) -> None:
         _add_debug_flag(sp)
@@ -386,6 +585,13 @@ Examples:
         "--part-hint", "--fpga-part-hint", dest="part_hint", default=None
     )
     s_instruments_list.add_argument("--timeout", type=int, default=180)
+    s_instruments_inventory = instruments_sub.add_parser("inventory")
+    _add_debug_flag(s_instruments_inventory)
+    s_instruments_inventory.add_argument(
+        "--part-hint", "--fpga-part-hint", dest="part_hint", default=None
+    )
+    s_instruments_inventory.add_argument("--ltx", default=None)
+    s_instruments_inventory.add_argument("--timeout", type=int, default=180)
 
     hls_epilog = """\
 Run finite, packaged Vitis HLS C simulations in a writable staged workspace.
@@ -1009,6 +1215,24 @@ Examples:
     add_sim_session_arg(s_sim_csr_write)
     s_sim_csr_write.add_argument("addr")
     s_sim_csr_write.add_argument("value")
+
+    s_sim_service_csr = sim_sub.add_parser(
+        "service-csr", help="resident dynamic-service CSR access"
+    )
+    _add_debug_flag(s_sim_service_csr)
+    sim_service_csr_sub = s_sim_service_csr.add_subparsers(
+        dest="sim_service_csr_cmd", required=True
+    )
+    s_sim_service_csr_read = sim_service_csr_sub.add_parser("read")
+    _add_debug_flag(s_sim_service_csr_read)
+    add_sim_session_arg(s_sim_service_csr_read)
+    s_sim_service_csr_read.add_argument("addr")
+    s_sim_service_csr_read.add_argument("--timeout", type=float, default=None)
+    s_sim_service_csr_write = sim_service_csr_sub.add_parser("write")
+    _add_debug_flag(s_sim_service_csr_write)
+    add_sim_session_arg(s_sim_service_csr_write)
+    s_sim_service_csr_write.add_argument("addr")
+    s_sim_service_csr_write.add_argument("value")
 
     s_sim_mem = sim_sub.add_parser("mem", help="Coyote host memory access")
     _add_debug_flag(s_sim_mem)

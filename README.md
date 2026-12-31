@@ -126,17 +126,86 @@ export FPGA_LTX=/path/to/cyt_top.ltx
 # show targets
 xdb targets
 
-# program board (uses FPGA_BITSTREAM/FPGA_LTX by default)
+# program board (uses FPGA_BITSTREAM; FPGA_LTX is optional)
 xdb program
 
-# list ILAs (uses FPGA_LTX by default when set; override with --ltx)
+# list ILAs, or inspect detailed ILA/VIO capabilities and dimensions
 xdb ilas
+xdb instruments inventory --ltx ./debug.ltx
 
 # capture (uses FPGA_LTX by default when set; override with --ltx)
 xdb capture \
   --ila hw_ila_1 \
   --csv ./ila.csv \
   --samples 2048
+
+# ChipScoPy: optionally keep one server/device/core session across commands
+xdb hw-session launch --name v80
+export XDB_HW_SESSION=v80
+
+# Decouple arm, status/wait, and waveform upload through that session
+xdb ila arm --ila hw_ila_1 --samples 256 --windows 4 --trigger-position 32
+xdb ila status --ila hw_ila_1
+xdb ila wait --ila hw_ila_1 --timeout 120
+xdb ila upload --ila hw_ila_1 --out ./ila.csv --format csv
+# Select probes/windows/samples, or export all data as VCD/CITF.
+xdb ila upload --ila hw_ila_1 --out ./window.vcd --format vcd \
+  --probe state --start-window 1 --window-count 1 --start-sample 32 --sample-count 128
+xdb waveform compare ./baseline.csv.json ./window.vcd.json
+xdb hw-bundle create --out ./debug-bundle \
+  --manifest ./workload.vcd.workflow.json --session v80 --max-bytes 67108864
+
+# ChipScoPy VIO inspection and explicitly confirmed output writes
+xdb vio list
+xdb vio read --vio hw_vio_1 --probe status
+xdb vio write --vio hw_vio_1 --set enable=1 --yes
+
+# Coordinate multiple ILAs; arm TRIG-IN followers before the TRIG-OUT source.
+xdb ila group-arm --ila ingress_ila --ila egress_ila \
+  --source-ila ingress_ila --trigger valid '==' 1 --samples 1024
+xdb ila group-status --ila ingress_ila --ila egress_ila
+xdb ila group-wait --ila ingress_ila --ila egress_ila
+xdb ila group-upload --ila ingress_ila --ila egress_ila \
+  --out-dir ./correlated --format vcd
+xdb hw-session status --name v80
+xdb hw-session close --name v80
+
+# Advanced ChipScoPy trigger: validate a TSM, then arm it with capture filtering
+xdb ila compile-trigger --ila hw_ila_1 --tsm ./trigger.tsm
+xdb ila arm \
+  --ila hw_ila_1 \
+  --samples 256 \
+  --tsm ./trigger.tsm \
+  --capture-value valid '==' 1 \
+  --capture-condition and \
+  --trig-out trigger_only
+
+# Reuse a checked-in generic JSON/TOML capture profile; explicit CLI values override it.
+xdb ila arm --ila hw_ila_1 --profile ./capture-profiles.toml --profile-name smoke
+
+# capture-profiles.toml:
+# schema = "xdb.ila-capture-profiles/v1"
+# [profiles.smoke]
+# samples = 1024
+# windows = 2
+# [[profiles.smoke.triggers]]
+# probe = "valid"
+# operator = "=="
+# value = 1
+
+# Arm, run a bounded host workload, wait, and upload in one operation.
+xdb ila with-capture --ila hw_ila_1 --out ./workload.vcd --format vcd \
+  --samples 1024 --trigger valid '==' 1 --host-timeout 30 --exec -- ./workload
+
+# ChipScoPy: the same basic setup as one blocking capture
+xdb capture \
+  --ila hw_ila_1 \
+  --csv ./ila.csv \
+  --samples 256 \
+  --windows 4 \
+  --trigger-position 32 \
+  --trigger state '==' 3 \
+  --trigger valid '==' 1
 
 # launch a persistent simulation session from a packaged runtime bundle
 # exported by an integration shell
@@ -216,6 +285,8 @@ xdb sim with-trace --transactions --axis /tb_top/dut/axis_in --exec-until-exit -
 xdb sim coyote-status
 xdb sim csr write 0x0 0x1234
 xdb sim csr read 0x0
+xdb sim service-csr write 0x100 0x1234
+xdb sim service-csr read 0x100 --timeout 5
 xdb sim mem write host 0x1000 --hex deadbeef
 xdb sim mem list
 xdb sim mem read host 0x1000 4
@@ -334,12 +405,21 @@ already a report file, omit `--report`.
 
 - `FPGA_PART_HINT` is used by default to select the hardware target.
   Matching is done against `PART=` from `get_property NAME`.
-- `FPGA_BITSTREAM` and `FPGA_LTX` are used by default for `xdb program`.
-- You can override with `--part-hint`/`--fpga-part-hint`, `--bit`, and `--ltx`.
-  `xdb program`, `xdb ilas`, and `xdb capture` apply the selected LTX before
-  refreshing the hardware device.
+- `FPGA_BITSTREAM` is used by default for `xdb program`; programming does not require an LTX file. Program results include the selected backend, target, part, server context, and SHA-256 identity of the programmed artifact.
+- `FPGA_LTX` is optional for programming and is used for ILA discovery/capture when supplied. You can override with `--part-hint`/`--fpga-part-hint`, `--bit`, and `--ltx`.
+- The ChipScoPy backend reads `HW_SERVER_URL` and `CS_SERVER_URL`, selects Versal devices by part, and uses `FPGA_JTAG_TARGET` to disambiguate. A part matching multiple devices without an explicit target is rejected rather than selecting the first device.
+- `xdb ilas` and `xdb capture` apply the selected LTX before discovering debug cores.
 - `FDEV_NAME` and `FPGA_BDF` are accepted as optional context flags.
-- Captures are one-shot and blocking (with timeout).
+- `xdb ila arm`, `status`, `wait`, and `upload` expose a decoupled ChipScoPy capture lifecycle. Without `XDB_HW_SESSION`, each finite command reconnects and rediscovers the selected ILA while capture state remains in the core. `xdb hw-session launch` creates an optional local daemon that owns and reuses one ChipScoPy session across commands selected through `XDB_HW_SESSION`; `status` and `close` make its lifetime explicit. The blocking `xdb capture` convenience command remains available.
+- Named `xdb.ila-capture-profiles/v1` JSON or TOML documents provide reusable capture defaults for samples/windows, trigger positions and comparisons, capture qualifiers, trigger I/O, TSM paths, source ILA, and export format. Profiles are explicit inputs, unknown fields fail closed, relative TSM paths resolve beside the profile, and command-line values override profile defaults. XDB does not discover project profiles automatically.
+- `xdb ila with-capture --exec -- <command>` performs arm → bounded host execution → wait → upload in order. Host stdout/stderr are retained beside the waveform with hashes and exit/timeout evidence; an unexpected exit is reported only after capture evidence is emitted.
+- `xdb hw-bundle create` exports supported waveform, multi-ILA, and host-command-capture manifests plus every referenced regular artifact into a size-bounded portable directory. The bundle manifest uses relative artifact paths, hashes every copy, optionally records persistent-session context, rejects symlinks, and refuses non-empty destinations.
+- `xdb instruments inventory` reports stable machine-readable ILA static information, capture depth, ports, probe metadata, match-unit properties, supported operations, and VIO port/probe directions and widths before a capture is configured.
+- Multi-ILA coordination arms at least two unique cores in one ChipScoPy session. With `--source-ila`, followers are armed first in TRIG-IN-only mode and the source is armed last with TRIG-OUT enabled; a concrete source probe trigger is mandatory. Group status/wait operations retain member identity, and group upload emits deterministic member filenames plus one `xdb.ila-group/v1` manifest with hashes and trigger positions.
+- ChipScoPy VIO support lists cores/probe directions, reads selected values and activity, and writes named output probes. Writes require explicit `--yes` confirmation and return immediate readback; XDB never infers or automatically drives VIO outputs.
+- Waveform upload supports CSV, VCD, and ChipScoPy's native CITF archive. CSV/VCD exports may select probes, windows, and sample ranges; CITF deliberately retains the complete waveform. Every upload writes an `xdb.ila-waveform/v1` JSON manifest beside the output with selection metadata and a SHA-256 integrity identity. `xdb waveform compare` validates both manifests/artifacts and reports content and export-metadata differences.
+- Captures use a wall-clock timeout. ChipScoPy supports bounded multi-window capture, an explicit per-window trigger position, repeated probe comparisons, AND/OR/NAND/NOR global trigger and capture conditions, capture qualifiers, trigger-in/out modes, and trigger state machines. `xdb ila compile-trigger` validates a TSM without arming the ILA. TSM and basic probe triggers are mutually exclusive.
+- Supported comparison operators are `==`, `!=`, `>`, `<`, `>=`, `<=`, and `||`; transition/don't-care bit patterns are passed through to ChipScoPy. Decimal values are passed as integers while hexadecimal and bit-pattern values are preserved as strings. Backends advertise these capabilities, and XDB rejects unsupported Vivado-backend options before connecting to hardware.
 - `xdb sim` currently supports the packaged runtime-backed flow, not the direct
   project-backed `.xpr` flow.
 - Direct project launch via `xdb sim launch --project ...` is not supported yet.
@@ -517,9 +597,15 @@ already a report file, omit `--report`.
   `--clean-env` control the wrapped host command. Use `--stream` with `--exec`
   to mirror host stdout/stderr live to the client on stderr while preserving the
   final trace JSON on stdout.
-- Current Coyote support is intentionally limited to the local host-memory
-  protocol implemented by the upstream Coyote simulation target. Remote RDMA and
-  TCP commands are not supported yet.
-- CSR addresses are byte addresses in the simulation protocol.
+- Current Coyote data-movement support is intentionally limited to the local
+  host-memory protocol implemented by the upstream Coyote simulation target.
+  Remote RDMA and TCP commands are not supported yet.
+- `xdb sim csr` addresses the vFPGA/application AXI-Lite interface.
+  `xdb sim service-csr` separately addresses the registered resident dynamic
+  service and requires a Coyote runtime with controlled external-service
+  simulation support. The two spaces never alias.
+- CSR addresses are byte addresses in the simulation protocol. Resident-service
+  addresses are relative to its rebased `0x000`–`0xfff` page, must be 8-byte
+  aligned, and must not include the production host BAR offset `0x1000`.
 - `xdb sim mem write host ...` accepts `--hex`, `--text`, or `--file`.
 - Output is intentionally minimal and script-friendly.
